@@ -293,6 +293,22 @@
       <div class="panel-heading">
         <h2>Komendy ręczne</h2>
       </div>
+
+      <div id="iosRedirectBox" role="alert" style="display: none; background: #fff3cd; border: 1px solid #ffeeba; padding: 15px; border-radius: 8px; margin-bottom: 15px;">
+        <p style="margin: 0 0 10px 0; color: #856404; font-weight: bold;">
+          Wykryto iPhone/iPad bez obsługi Bluetooth w tej przeglądarce.
+        </p>
+        <a id="btnOpenBluefy" href="#" style="display: inline-block; padding: 12px 20px; background: #007bff; color: white; text-decoration: none; border-radius: 5px; font-weight: bold; margin-bottom: 10px;">
+          Otwórz stronę w Bluefy
+        </a>
+        <div style="font-size: 12px; color: #555;">
+          Nie masz jeszcze aplikacji?
+          <a href="https://apps.apple.com/pl/app/bluefy-web-ble-browser/id1492822055" target="_blank" rel="noopener">
+            Pobierz Bluefy z App Store
+          </a>
+        </div>
+      </div>
+
       <div class="command-grid">
         <button class="cmd-btn" data-cmd="ATZ" disabled>ATZ Reset</button>
         <button class="cmd-btn" data-cmd="ATE0" disabled>ATE0 Bez echa</button>
@@ -333,6 +349,48 @@
   </main>
 
   <script>
+    (function handleIOSBluefyRedirect() {
+      const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+        (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+      const needsBluefy = isIOS && !navigator.bluetooth;
+      const box = document.getElementById('iosRedirectBox');
+      const btn = document.getElementById('btnOpenBluefy');
+      const connectBtn = document.getElementById('btnConnect');
+
+      if (!needsBluefy) {
+        return;
+      }
+
+      const currentUrl = window.location.href;
+      const bluefyUrl = `bluefy://open?url=${encodeURIComponent(currentUrl)}`;
+      const redirectStorageKey = `nCOBD.bluefyRedirectAttempted:${currentUrl}`;
+      let redirectAlreadyAttempted = false;
+
+      if (box && btn) {
+        btn.href = bluefyUrl;
+        box.style.display = 'block';
+      }
+      if (connectBtn) {
+        connectBtn.style.display = 'none';
+      }
+
+      try {
+        redirectAlreadyAttempted =
+          window.sessionStorage.getItem(redirectStorageKey) === '1';
+        if (!redirectAlreadyAttempted) {
+          window.sessionStorage.setItem(redirectStorageKey, '1');
+        }
+      } catch (error) {
+        // Brak sessionStorage nie może zablokować ręcznego przycisku Bluefy.
+      }
+
+      if (!redirectAlreadyAttempted) {
+        window.setTimeout(() => {
+          window.location.assign(bluefyUrl);
+        }, 0);
+      }
+    })();
+
     const btnConnect = document.getElementById('btnConnect');
     const btnReadObfcm = document.getElementById('btnReadObfcm');
     const btnShareObfcm = document.getElementById('btnShareObfcm');
