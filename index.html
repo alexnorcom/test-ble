@@ -541,6 +541,9 @@
     let deviceName = '';
     let lastReport = null;
 
+    // Niektóre adaptery BLE wysyłają kolejne ramki po znaku zachęty ELM.
+    const TRAILING_RESPONSE_DELAY = 500;
+
     const commandQueue = [];
     const rawResponses = new Map();
     const communicationTrace = [];
@@ -605,9 +608,24 @@
         upper === '?';
     }
 
+    function scheduleResponseSettle(command) {
+      clearTimeout(command.settleTimer);
+      command.settleTimer = window.setTimeout(() => {
+        if (activeCommand !== command) {
+          return;
+        }
+
+        const response = command.pendingResponse;
+        addTrace('RX', response);
+        log(`<< ODEBRANO: ${formatResponseForLog(response)}`);
+        settleActiveCommand(null, response);
+      }, TRAILING_RESPONSE_DELAY);
+    }
+
     function rejectPendingCommands(reason) {
       if (activeCommand) {
         clearTimeout(activeCommand.timer);
+        clearTimeout(activeCommand.settleTimer);
         activeCommand.reject(reason);
         activeCommand = null;
       }
@@ -627,6 +645,7 @@
 
       activeCommand = null;
       clearTimeout(command.timer);
+      clearTimeout(command.settleTimer);
       if (error) {
         command.reject(error);
       } else {
@@ -672,6 +691,14 @@
       }
     }
 
+    function formatElmCommand(command) {
+      const normalized = String(command).trim().toUpperCase().replace(/\s+/g, '');
+      if (/^[0-9A-F]{4}$/.test(normalized)) {
+        return `${normalized.slice(0, 2)} ${normalized.slice(2)}`;
+      }
+      return String(command).trim().toUpperCase();
+    }
+
     function sendElmCommand(command, timeout = 8000) {
       if (!writeChar) {
         return Promise.reject(new Error('Adapter nie jest połączony.'));
@@ -679,11 +706,14 @@
 
       return new Promise((resolve, reject) => {
         commandQueue.push({
-          text: command.trim().toUpperCase(),
+          text: formatElmCommand(command),
           timeout,
           resolve,
           reject,
-          timer: null
+          timer: null,
+          settleTimer: null,
+          waitingForTrailing: false,
+          pendingResponse: ''
         });
         void processCommandQueue();
       });
@@ -691,17 +721,31 @@
 
     function handleNotification(event) {
       const chunk = decoder.decode(event.target.value);
-      rxBuffer += chunk;
 
-      let promptIndex = rxBuffer.indexOf('>');
-      while (promptIndex >= 0) {
-        const response = rxBuffer.slice(0, promptIndex);
-        rxBuffer = rxBuffer.slice(promptIndex + 1);
-        addTrace('RX', response);
-        log(`<< ODEBRANO: ${formatResponseForLog(response)}`);
-        settleActiveCommand(null, response);
-        promptIndex = rxBuffer.indexOf('>');
+      if (activeCommand && activeCommand.waitingForTrailing) {
+        activeCommand.pendingResponse += chunk;
+        scheduleResponseSettle(activeCommand);
+        return;
       }
+
+      rxBuffer += chunk;
+      const promptIndex = rxBuffer.indexOf('>');
+      if (promptIndex < 0) {
+        return;
+      }
+
+      const response = rxBuffer.slice(0, promptIndex);
+      const trailing = rxBuffer.slice(promptIndex + 1);
+      rxBuffer = '';
+
+      if (!activeCommand) {
+        log(`<< ODEBRANO bez oczekującej komendy: ${formatResponseForLog(response + trailing)}`);
+        return;
+      }
+
+      activeCommand.waitingForTrailing = true;
+      activeCommand.pendingResponse = response + trailing;
+      scheduleResponseSettle(activeCommand);
     }
 
     function isConfigurationError(response) {
@@ -771,6 +815,25 @@
         payload = payload.slice(0, declaredLength * 2);
       }
       return payload;
+    }
+
+    function declaredResponseLength(response) {
+      for (const sourceLine of responseLines(response)) {
+        const lineHex = normalizeHex(removeLinePrefix(sourceLine));
+        if (isElmLengthLine(lineHex)) {
+          return Number.parseInt(lineHex, 16);
+        }
+      }
+      return -1;
+    }
+
+    function isIncompleteResponse(command, response) {
+      const declaredLength = declaredResponseLength(response);
+      if (declaredLength <= 0) {
+        return false;
+      }
+      const payload = buildPayloadFromResponse(command, response);
+      return payload.length < declaredLength * 2;
     }
 
     function readDword(payload, index) {
@@ -1159,7 +1222,18 @@
             `Pobieranie OBFCM ${index + 1}/${OBFCM_COMMANDS.length}: ${command}`,
             '#146c94'
           );
-          const response = await sendElmCommand(command, 10000);
+          let response = await sendElmCommand(command, 10000);
+          if (isIncompleteResponse(command, response)) {
+            log(
+              `UWAGA: Niepełna odpowiedź ${formatObdCommand(command)}; powtarzam odczyt.`
+            );
+            response = await sendElmCommand(command, 10000);
+            if (isIncompleteResponse(command, response)) {
+              log(
+                `UWAGA: Druga odpowiedź ${formatObdCommand(command)} nadal jest niepełna.`
+              );
+            }
+          }
           rawResponses.set(command, response);
         }
 
