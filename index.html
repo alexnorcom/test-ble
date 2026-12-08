@@ -293,6 +293,22 @@
       <div class="panel-heading">
         <h2>Komendy ręczne</h2>
       </div>
+
+      <div id="iosRedirectBox" role="alert" style="display: none; background: #fff3cd; border: 1px solid #ffeeba; padding: 15px; border-radius: 8px; margin-bottom: 15px;">
+        <p style="margin: 0 0 10px 0; color: #856404; font-weight: bold;">
+          Wykryto iPhone/iPad bez obsługi Bluetooth w tej przeglądarce.
+        </p>
+        <a id="btnOpenBluefy" href="#" style="display: inline-block; padding: 12px 20px; background: #007bff; color: white; text-decoration: none; border-radius: 5px; font-weight: bold; margin-bottom: 10px;">
+          Otwórz stronę w Bluefy
+        </a>
+        <div style="font-size: 12px; color: #555;">
+          Nie masz jeszcze aplikacji?
+          <a href="https://apps.apple.com/pl/app/bluefy-web-ble-browser/id1492822055" target="_blank" rel="noopener">
+            Pobierz Bluefy z App Store
+          </a>
+        </div>
+      </div>
+
       <div class="command-grid">
         <button class="cmd-btn" data-cmd="ATZ" disabled>ATZ Reset</button>
         <button class="cmd-btn" data-cmd="ATE0" disabled>ATE0 Bez echa</button>
@@ -333,6 +349,48 @@
   </main>
 
   <script>
+    (function handleIOSBluefyRedirect() {
+      const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+        (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+      const needsBluefy = isIOS && !navigator.bluetooth;
+      const box = document.getElementById('iosRedirectBox');
+      const btn = document.getElementById('btnOpenBluefy');
+      const connectBtn = document.getElementById('btnConnect');
+
+      if (!needsBluefy) {
+        return;
+      }
+
+      const currentUrl = window.location.href;
+      const bluefyUrl = `bluefy://open?url=${encodeURIComponent(currentUrl)}`;
+      const redirectStorageKey = `nCOBD.bluefyRedirectAttempted:${currentUrl}`;
+      let redirectAlreadyAttempted = false;
+
+      if (box && btn) {
+        btn.href = bluefyUrl;
+        box.style.display = 'block';
+      }
+      if (connectBtn) {
+        connectBtn.style.display = 'none';
+      }
+
+      try {
+        redirectAlreadyAttempted =
+          window.sessionStorage.getItem(redirectStorageKey) === '1';
+        if (!redirectAlreadyAttempted) {
+          window.sessionStorage.setItem(redirectStorageKey, '1');
+        }
+      } catch (error) {
+        // Brak sessionStorage nie może zablokować ręcznego przycisku Bluefy.
+      }
+
+      if (!redirectAlreadyAttempted) {
+        window.setTimeout(() => {
+          window.location.assign(bluefyUrl);
+        }, 0);
+      }
+    })();
+
     const btnConnect = document.getElementById('btnConnect');
     const btnReadObfcm = document.getElementById('btnReadObfcm');
     const btnShareObfcm = document.getElementById('btnShareObfcm');
@@ -483,6 +541,9 @@
     let deviceName = '';
     let lastReport = null;
 
+    // Niektóre adaptery BLE wysyłają kolejne ramki po znaku zachęty ELM.
+    const TRAILING_RESPONSE_DELAY = 500;
+
     const commandQueue = [];
     const rawResponses = new Map();
     const communicationTrace = [];
@@ -547,9 +608,24 @@
         upper === '?';
     }
 
+    function scheduleResponseSettle(command) {
+      clearTimeout(command.settleTimer);
+      command.settleTimer = window.setTimeout(() => {
+        if (activeCommand !== command) {
+          return;
+        }
+
+        const response = command.pendingResponse;
+        addTrace('RX', response);
+        log(`<< ODEBRANO: ${formatResponseForLog(response)}`);
+        settleActiveCommand(null, response);
+      }, TRAILING_RESPONSE_DELAY);
+    }
+
     function rejectPendingCommands(reason) {
       if (activeCommand) {
         clearTimeout(activeCommand.timer);
+        clearTimeout(activeCommand.settleTimer);
         activeCommand.reject(reason);
         activeCommand = null;
       }
@@ -569,6 +645,7 @@
 
       activeCommand = null;
       clearTimeout(command.timer);
+      clearTimeout(command.settleTimer);
       if (error) {
         command.reject(error);
       } else {
@@ -614,6 +691,14 @@
       }
     }
 
+    function formatElmCommand(command) {
+      const normalized = String(command).trim().toUpperCase().replace(/\s+/g, '');
+      if (/^[0-9A-F]{4}$/.test(normalized)) {
+        return `${normalized.slice(0, 2)} ${normalized.slice(2)}`;
+      }
+      return String(command).trim().toUpperCase();
+    }
+
     function sendElmCommand(command, timeout = 8000) {
       if (!writeChar) {
         return Promise.reject(new Error('Adapter nie jest połączony.'));
@@ -621,11 +706,14 @@
 
       return new Promise((resolve, reject) => {
         commandQueue.push({
-          text: command.trim().toUpperCase(),
+          text: formatElmCommand(command),
           timeout,
           resolve,
           reject,
-          timer: null
+          timer: null,
+          settleTimer: null,
+          waitingForTrailing: false,
+          pendingResponse: ''
         });
         void processCommandQueue();
       });
@@ -633,17 +721,31 @@
 
     function handleNotification(event) {
       const chunk = decoder.decode(event.target.value);
-      rxBuffer += chunk;
 
-      let promptIndex = rxBuffer.indexOf('>');
-      while (promptIndex >= 0) {
-        const response = rxBuffer.slice(0, promptIndex);
-        rxBuffer = rxBuffer.slice(promptIndex + 1);
-        addTrace('RX', response);
-        log(`<< ODEBRANO: ${formatResponseForLog(response)}`);
-        settleActiveCommand(null, response);
-        promptIndex = rxBuffer.indexOf('>');
+      if (activeCommand && activeCommand.waitingForTrailing) {
+        activeCommand.pendingResponse += chunk;
+        scheduleResponseSettle(activeCommand);
+        return;
       }
+
+      rxBuffer += chunk;
+      const promptIndex = rxBuffer.indexOf('>');
+      if (promptIndex < 0) {
+        return;
+      }
+
+      const response = rxBuffer.slice(0, promptIndex);
+      const trailing = rxBuffer.slice(promptIndex + 1);
+      rxBuffer = '';
+
+      if (!activeCommand) {
+        log(`<< ODEBRANO bez oczekującej komendy: ${formatResponseForLog(response + trailing)}`);
+        return;
+      }
+
+      activeCommand.waitingForTrailing = true;
+      activeCommand.pendingResponse = response + trailing;
+      scheduleResponseSettle(activeCommand);
     }
 
     function isConfigurationError(response) {
@@ -713,6 +815,25 @@
         payload = payload.slice(0, declaredLength * 2);
       }
       return payload;
+    }
+
+    function declaredResponseLength(response) {
+      for (const sourceLine of responseLines(response)) {
+        const lineHex = normalizeHex(removeLinePrefix(sourceLine));
+        if (isElmLengthLine(lineHex)) {
+          return Number.parseInt(lineHex, 16);
+        }
+      }
+      return -1;
+    }
+
+    function isIncompleteResponse(command, response) {
+      const declaredLength = declaredResponseLength(response);
+      if (declaredLength <= 0) {
+        return false;
+      }
+      const payload = buildPayloadFromResponse(command, response);
+      return payload.length < declaredLength * 2;
     }
 
     function readDword(payload, index) {
@@ -1101,7 +1222,18 @@
             `Pobieranie OBFCM ${index + 1}/${OBFCM_COMMANDS.length}: ${command}`,
             '#146c94'
           );
-          const response = await sendElmCommand(command, 10000);
+          let response = await sendElmCommand(command, 10000);
+          if (isIncompleteResponse(command, response)) {
+            log(
+              `UWAGA: Niepełna odpowiedź ${formatObdCommand(command)}; powtarzam odczyt.`
+            );
+            response = await sendElmCommand(command, 10000);
+            if (isIncompleteResponse(command, response)) {
+              log(
+                `UWAGA: Druga odpowiedź ${formatObdCommand(command)} nadal jest niepełna.`
+              );
+            }
+          }
           rawResponses.set(command, response);
         }
 
