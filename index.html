@@ -541,8 +541,8 @@
     let deviceName = '';
     let lastReport = null;
 
-    // Niektóre adaptery BLE wysyłają kolejne ramki po znaku zachęty ELM.
-    const TRAILING_RESPONSE_DELAY = 500;
+    // Opóźnienie stosujemy wyłącznie dla niepełnych odpowiedzi wieloramkowych.
+    const INCOMPLETE_RESPONSE_GRACE_DELAY = 500;
 
     const commandQueue = [];
     const rawResponses = new Map();
@@ -608,6 +608,18 @@
         upper === '?';
     }
 
+    function settlePendingResponse(command) {
+      if (activeCommand !== command) {
+        return;
+      }
+
+      command.waitingForTrailing = false;
+      const response = command.pendingResponse;
+      addTrace('RX', response);
+      log(`<< ODEBRANO: ${formatResponseForLog(response)}`);
+      settleActiveCommand(null, response);
+    }
+
     function scheduleResponseSettle(command) {
       clearTimeout(command.settleTimer);
       command.settleTimer = window.setTimeout(() => {
@@ -615,11 +627,22 @@
           return;
         }
 
-        const response = command.pendingResponse;
-        addTrace('RX', response);
-        log(`<< ODEBRANO: ${formatResponseForLog(response)}`);
-        settleActiveCommand(null, response);
-      }, TRAILING_RESPONSE_DELAY);
+        settlePendingResponse(command);
+      }, INCOMPLETE_RESPONSE_GRACE_DELAY);
+    }
+
+    function settleResponseWhenReady(command) {
+      if (activeCommand !== command) {
+        return;
+      }
+
+      if (isIncompleteResponse(command.text, command.pendingResponse)) {
+        command.waitingForTrailing = true;
+        scheduleResponseSettle(command);
+        return;
+      }
+
+      settlePendingResponse(command);
     }
 
     function rejectPendingCommands(reason) {
@@ -724,7 +747,7 @@
 
       if (activeCommand && activeCommand.waitingForTrailing) {
         activeCommand.pendingResponse += chunk;
-        scheduleResponseSettle(activeCommand);
+        settleResponseWhenReady(activeCommand);
         return;
       }
 
@@ -743,9 +766,8 @@
         return;
       }
 
-      activeCommand.waitingForTrailing = true;
       activeCommand.pendingResponse = response + trailing;
-      scheduleResponseSettle(activeCommand);
+      settleResponseWhenReady(activeCommand);
     }
 
     function isConfigurationError(response) {
